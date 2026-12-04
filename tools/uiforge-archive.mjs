@@ -12,13 +12,14 @@
 
 import process from 'node:process'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { mkdirSync, writeFileSync } from 'node:fs'
+import { pathToFileURL, fileURLToPath } from 'node:url'
+import { mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { loadChromium, launchFor, challengeGoto } from './uiforge-capture.mjs'
 
 const argv = process.argv.slice(2)
 if (!argv.length || argv.includes('-h') || argv.includes('--help')) {
-  console.log(`\n  uiforge-archive — record a site's code + network, replay it so the REAL behavior runs offline.\n\n  node uiforge-archive.mjs <url> --out-dir ./archive [--explore] [--headed] [--profile dir] [--viewport WxH]\n  then  node ./archive/serve.mjs  and open the printed URL.\n`)
+  console.log(`\n  uiforge-archive — record a site's code + network, replay it so the REAL behavior runs offline.\n\n  node uiforge-archive.mjs <url> --out-dir ./archive [--explore] [--headed] [--profile dir] [--viewport WxH]\n        [--ego]  capture inside the user's ego-lite browser (session from the ego profile; no auth.json needed)\n  then  node ./archive/serve.mjs  and open the printed URL.\n`)
   process.exit(0)
 }
 const valAt = n => { const i = argv.indexOf(n); return i >= 0 && argv[i + 1] ? argv[i + 1] : null }
@@ -26,7 +27,12 @@ const outDir = valAt('--out-dir') || './archive'
 const [vw, vh] = (valAt('--viewport') || '1440x900').split('x').map(Number)
 const explore = argv.includes('--explore')
 const capOpts = { headed: argv.includes('--headed'), profile: valAt('--profile'), storageState: valAt('--storage-state') }
-const valueIdx = new Set(); for (const nm of ['--out-dir', '--viewport', '--profile', '--storage-state']) { const i = argv.indexOf(nm); if (i >= 0) valueIdx.add(i + 1) }
+// --ego：用 ego-lite 作为捕获引擎（登录态在 ego profile 内，抓取必须发生在该浏览器里）
+const useEgo = argv.includes('--ego') || process.env.UIFORGE_EGO === '1'
+const egoCmd = valAt('--ego-cmd') || process.env.EGO_BROWSER_CMD || (process.platform === 'win32' ? 'ego-browser.exe' : 'ego-browser')
+const egoSpaceRaw = valAt('--ego-space') || process.env.EGO_TASK_SPACE_ID || null
+const egoSpace = egoSpaceRaw ? (Number(egoSpaceRaw) || egoSpaceRaw) : null
+const valueIdx = new Set(); for (const nm of ['--out-dir', '--viewport', '--profile', '--storage-state', '--ego-cmd', '--ego-space']) { const i = argv.indexOf(nm); if (i >= 0) valueIdx.add(i + 1) }
 const start = argv.find((a, idx) => !a.startsWith('--') && !valueIdx.has(idx))
 if (!start) { console.error('  no url'); process.exit(1) }
 
@@ -103,36 +109,75 @@ async function warm(page) {
   } catch {}
 }
 
+// ego-lite 捕获引擎：spawn `ego-browser nodejs`，stdin 注入 runner（动态 import ego-capture.mjs），
+// 结果 JSON 落到 outDir/.ego-capture.json 后读回。登录态在 ego profile 内，无需 auth.json。
+async function captureViaEgo(startUrl, { explore, norm }) {
+  mkdirSync(outDir, { recursive: true })
+  const outFile = path.resolve(outDir, '.ego-capture.json').split(path.sep).join('/')   // ego 脚本不继承 cwd，必须绝对路径
+  const selfDir = path.dirname(fileURLToPath(import.meta.url))
+  const runner = [
+    'const fs = await import("node:fs/promises")',
+    'const P = ' + JSON.stringify({ start: startUrl, explore, spaceId: egoSpace }),
+    'const MOD = await import(' + JSON.stringify(pathToFileURL(path.join(selfDir, 'ego-capture.mjs')).href) + ')',
+    'const r = await MOD.run(P)',
+    'await fs.writeFile(' + JSON.stringify(outFile) + ', JSON.stringify(r))',
+    'console.log("CAPTURE_DONE")',
+  ].join('\n')
+  const child = spawn(egoCmd, ['nodejs'], { stdio: ['pipe', 'pipe', 'inherit'] })
+  let spawnErr = ''
+  child.stdout.on('data', d => process.stdout.write(d))
+  const killT = setTimeout(() => { try { child.kill() } catch {} }, 240000)
+  child.stdin.write(runner); child.stdin.end()
+  const code = await new Promise(resolve => { child.on('error', e => { spawnErr = String(e); resolve(-1) }); child.on('exit', c => resolve(c)) })
+  clearTimeout(killT)
+  if (code !== 0) throw new Error('ego-browser capture failed (exit ' + code + ') ' + spawnErr)
+  const data = JSON.parse(readFileSync(outFile, 'utf8'))
+  try { rmSync(outFile) } catch {}
+  const rec = new Map()
+  for (const r of data.responses || []) rec.set(r.method + ' ' + norm(r.url), { method: r.method, url: r.url, status: r.status, headers: r.headers, body: Buffer.from(r.bodyB64, 'base64') })
+  return { rec, docHtml: data.docHtml || '', origin: data.origin || startUrl }
+}
+
 async function run() {
   const B = '\x1b[1m', D = '\x1b[2m', G = '\x1b[32m', C = '\x1b[36m', X = '\x1b[0m'
-  const chromium = await loadChromium()
-  if (!chromium) { console.error('  Playwright not found'); process.exit(3) }
-  const { page, close } = await launchFor(chromium, { width: vw, height: vh }, capOpts)
   const rec = new Map()   // "METHOD normUrl" → { method, url, status, headers, body:Buffer }
   const norm = u => { try { const x = new URL(u); for (const p of ['_rsc', '__nextDataReq', '_', 'cb', 'ts', 'timestamp']) x.searchParams.delete(p); return x.origin + x.pathname + (x.search || '') } catch { return u } }
-  const add = async r => {
-    try {
-      const req = r.request(); const method = req.method(); const url = r.url()
-      if (/^data:|^blob:/.test(url)) return
-      const key = method + ' ' + norm(url)
-      const body = await r.body().catch(() => null); if (!body || body.length > MAX_BODY) return
-      const h = r.headers(); const headers = {}
-      for (const k of Object.keys(h)) { const lk = k.toLowerCase(); if (['content-encoding', 'content-length', 'transfer-encoding', 'set-cookie', 'strict-transport-security', 'content-security-policy'].includes(lk)) continue; headers[lk] = h[k] }
-      rec.set(key, { method, url, status: r.status(), headers, body })
-    } catch {}
-  }
-  page.on('response', add)
-
   let docHtml = '', origin = start
-  try {
-    console.log(`\n  ${B}UIForge archive${X} ${D}← ${start}${X}`)
-    await challengeGoto(page, start)
-    await page.waitForTimeout(1200)
-    if (explore) { process.stdout.write(`    ${C}exploring${X} ${D}(warming cache: scroll + in-page controls)…${X}\n`); await warm(page) }
-    await page.waitForTimeout(500)
-    origin = await page.evaluate(() => location.origin).catch(() => start)
-    docHtml = await page.content().catch(() => '')
-  } finally { await close() }
+
+  if (useEgo) {
+    // 登录态在 ego profile 内（HttpOnly cookie 无法导出），捕获发生在 ego 浏览器里，无需 --storage-state
+    if (capOpts.storageState) console.log(`    ${D}--storage-state ignored in ego mode: session lives in the ego profile${X}`)
+    console.log(`\n  ${B}UIForge archive${X} ${D}(ego engine${egoSpace ? ' space ' + egoSpace : ''})← ${start}${X}`)
+    const ego = await captureViaEgo(start, { explore, norm })
+    for (const [k, v] of ego.rec) rec.set(k, v)
+    docHtml = ego.docHtml; origin = ego.origin
+  } else {
+    const chromium = await loadChromium()
+    if (!chromium) { console.error('  Playwright not found'); process.exit(3) }
+    const { page, close } = await launchFor(chromium, { width: vw, height: vh }, capOpts)
+    const add = async r => {
+      try {
+        const req = r.request(); const method = req.method(); const url = r.url()
+        if (/^data:|^blob:/.test(url)) return
+        const key = method + ' ' + norm(url)
+        const body = await r.body().catch(() => null); if (!body || body.length > MAX_BODY) return
+        const h = r.headers(); const headers = {}
+        for (const k of Object.keys(h)) { const lk = k.toLowerCase(); if (['content-encoding', 'content-length', 'transfer-encoding', 'set-cookie', 'strict-transport-security', 'content-security-policy'].includes(lk)) continue; headers[lk] = h[k] }
+        rec.set(key, { method, url, status: r.status(), headers, body })
+      } catch {}
+    }
+    page.on('response', add)
+
+    try {
+      console.log(`\n  ${B}UIForge archive${X} ${D}← ${start}${X}`)
+      await challengeGoto(page, start)
+      await page.waitForTimeout(1200)
+      if (explore) { process.stdout.write(`    ${C}exploring${X} ${D}(warming cache: scroll + in-page controls)…${X}\n`); await warm(page) }
+      await page.waitForTimeout(500)
+      origin = await page.evaluate(() => location.origin).catch(() => start)
+      docHtml = await page.content().catch(() => '')
+    } finally { await close() }
+  }
 
   // pick the main-document record for '/', else fall back to the rendered content()
   const startNorm = norm(start)
