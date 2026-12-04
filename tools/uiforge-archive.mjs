@@ -101,6 +101,8 @@ async function warm(page) {
       const clickable = [...document.querySelectorAll('[role=tab],[aria-controls],[aria-expanded],[data-tab],button,summary,[role=button]')]
         .filter(el => { const a = el.closest('a[href]'); if (a && !/^#/.test(a.getAttribute('href') || '')) return false
           const t = (el.textContent || '').trim().toLowerCase()
+          // 绝不预点登出/注销类控件：会直接销毁登录会话，后续抓取全部变成登录页
+          if (/log\s?out|sign\s?out|log\s?off|退出登录|退出账号|登出|注销登录/.test(t)) return false
           return el.tagName === 'SUMMARY' || el.hasAttribute('role') || el.hasAttribute('aria-controls') || el.hasAttribute('aria-expanded') || el.hasAttribute('data-tab') || /more|load|show|next|prev|tab|view all|see all|filter|sort/.test(t) })
         .slice(0, 40)
       for (const el of clickable) { try { el.click(); await sleep(160) } catch {} }
