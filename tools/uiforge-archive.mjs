@@ -8,12 +8,13 @@
 //
 // Usage:
 //   node uiforge-archive.mjs <url> --out-dir ./archive [--explore] [--headed] [--profile dir] [--viewport WxH]
+//   node uiforge-archive.mjs --urls urls.txt --out-dir ./archive --ego   (batch: one ego process, resumable)
 //   then:  node ./archive/serve.mjs   → open the printed http://localhost:PORT
 
 import process from 'node:process'
 import path from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
-import { mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, appendFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { loadChromium, launchFor, challengeGoto } from './uiforge-capture.mjs'
 
@@ -34,9 +35,10 @@ const blockList = argv.reduce((acc, a, i) => (a === '--block' && argv[i + 1] ? [
 const egoCmd = valAt('--ego-cmd') || process.env.EGO_BROWSER_CMD || (process.platform === 'win32' ? 'ego-browser.exe' : 'ego-browser')
 const egoSpaceRaw = valAt('--ego-space') || process.env.EGO_TASK_SPACE_ID || null
 const egoSpace = egoSpaceRaw ? (Number(egoSpaceRaw) || egoSpaceRaw) : null
-const valueIdx = new Set(); for (const nm of ['--out-dir', '--viewport', '--profile', '--storage-state', '--ego-cmd', '--ego-space', '--block']) { const i = argv.indexOf(nm); if (i >= 0) valueIdx.add(i + 1) }
+const valueIdx = new Set(); for (const nm of ['--out-dir', '--viewport', '--profile', '--storage-state', '--ego-cmd', '--ego-space', '--block', '--urls']) { const i = argv.indexOf(nm); if (i >= 0) valueIdx.add(i + 1) }
 const start = argv.find((a, idx) => !a.startsWith('--') && !valueIdx.has(idx))
-if (!start) { console.error('  no url'); process.exit(1) }
+const urlsFileArg = valAt('--urls')
+if (!start && !urlsFileArg) { console.error('  no url'); process.exit(1) }
 
 const MAX_BODY = 12 * 1024 * 1024
 const hash = s => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return h.toString(36) }
@@ -113,6 +115,33 @@ async function warm(page) {
   } catch {}
 }
 
+// ego-lite 批量捕获：一次 spawn、同一个 ego space 顺序抓多个 URL（省掉每页 5~8s 的进程/space 创建）
+// timeout 按页数缩放（默认 120s/页 + 120s 余量），否则长任务会被过早杀掉
+async function captureViaEgoBatch(urls, { explore, norm }) {
+  mkdirSync(outDir, { recursive: true })
+  const outFile = path.resolve(outDir, '.ego-batch.json').split(path.sep).join('/')
+  const selfDir = path.dirname(fileURLToPath(import.meta.url))
+  const runner = [
+    'const fs = await import("node:fs/promises")',
+    'const P = ' + JSON.stringify({ urls, explore, spaceId: egoSpace, blockAds: !argv.includes('--no-block'), blockUrls: blockList }),
+    'const MOD = await import(' + JSON.stringify(pathToFileURL(path.join(selfDir, 'ego-capture.mjs')).href) + ')',
+    'const r = await MOD.runBatch(P)',
+    'await fs.writeFile(' + JSON.stringify(outFile) + ', JSON.stringify(r))',
+    'console.log("CAPTURE_DONE")',
+  ].join('\n')
+  const child = spawn(egoCmd, ['nodejs'], { stdio: ['pipe', 'pipe', 'inherit'] })
+  let spawnErr = ''
+  child.stdout.on('data', d => process.stdout.write(d))
+  const killT = setTimeout(() => { try { child.kill() } catch {} }, Math.max(600000, urls.length * 120000 + 120000))
+  child.stdin.write(runner); child.stdin.end()
+  const code = await new Promise(resolve => { child.on('error', e => { spawnErr = String(e); resolve(-1) }); child.on('exit', c => resolve(c)) })
+  clearTimeout(killT)
+  if (code !== 0) throw new Error('ego-browser batch capture failed (exit ' + code + ') ' + spawnErr)
+  const data = JSON.parse(readFileSync(outFile, 'utf8'))
+  try { rmSync(outFile) } catch {}
+  return data.results || []
+}
+
 // ego-lite 捕获引擎：spawn `ego-browser nodejs`，stdin 注入 runner（动态 import ego-capture.mjs），
 // 结果 JSON 落到 outDir/.ego-capture.json 后读回。登录态在 ego profile 内，无需 auth.json。
 async function captureViaEgo(startUrl, { explore, norm }) {
@@ -151,10 +180,37 @@ async function run() {
   if (useEgo) {
     // 登录态在 ego profile 内（HttpOnly cookie 无法导出），捕获发生在 ego 浏览器里，无需 --storage-state
     if (capOpts.storageState) console.log(`    ${D}--storage-state ignored in ego mode: session lives in the ego profile${X}`)
-    console.log(`\n  ${B}UIForge archive${X} ${D}(ego engine${egoSpace ? ' space ' + egoSpace : ''})← ${start}${X}`)
-    const ego = await captureViaEgo(start, { explore, norm })
-    for (const [k, v] of ego.rec) rec.set(k, v)
-    docHtml = ego.docHtml; origin = ego.origin
+  const urlsFile = valAt('--urls')
+      // 批量模式：单进程 + 单 space 顺序抓，结果合并进同一个 archive
+    if (urlsFile) {
+      if (!existsSync(urlsFile)) { console.error(`  找不到 URL 清单: ${urlsFile}`); process.exit(1) }
+      const urls = readFileSync(urlsFile, 'utf8').split('\n').map(s => s.trim()).filter(Boolean)
+      // 断点续抓：<out-dir>/.ego-done 里已记录的 URL 跳过
+      const doneFile = path.resolve(outDir, '.ego-done')
+      const doneSet = new Set(existsSync(doneFile) ? readFileSync(doneFile, 'utf8').split('\n').map(s => s.trim()).filter(Boolean) : [])
+      const todo = urls.filter(u => !doneSet.has(u))
+      if (doneSet.size) console.log(`    ${D}断点续抓：已完成 ${doneSet.size} 页，本次待抓 ${todo.length} 页${X}`)
+      if (!todo.length) { console.log(`    ${G}清单已全部完成${X}`); process.exit(0) }
+      console.log(`\n  ${B}UIForge archive${X} ${D}(ego engine · batch ${todo.length} urls${egoSpace ? ' space ' + egoSpace : ''})${X}`)
+      const results = await captureViaEgoBatch(todo, { explore, norm })
+      let failN = 0
+      for (const r of results) {
+        if (!r.ok) { failN++; continue }
+        for (const resp of r.responses || []) {
+          rec.set(resp.method + ' ' + norm(resp.url), {
+            method: resp.method, url: resp.url, status: resp.status,
+            headers: resp.headers, body: Buffer.from(resp.bodyB64, 'base64'),
+          })
+        }
+        appendFileSync(doneFile, r.start + '\n')
+        if (!docHtml) { docHtml = r.docHtml || ''; origin = r.origin || r.start }
+      }
+      console.log(`    ${C}batch${X} ${D}ok=${results.length - failN} failed=${failN}${X}`)
+    } else {
+      const ego = await captureViaEgo(start, { explore, norm })
+      for (const [k, v] of ego.rec) rec.set(k, v)
+      docHtml = ego.docHtml; origin = ego.origin
+    }
   } else {
     const chromium = await loadChromium()
     if (!chromium) { console.error('  Playwright not found'); process.exit(3) }

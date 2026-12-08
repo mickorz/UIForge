@@ -1,11 +1,19 @@
 // ego-capture.mjs — UIForge 的 ego-lite 捕获引擎（由 ego-browser nodejs 环境加载执行）
-// 调用方：uiforge-archive.mjs --ego 通过 stdin 注入 runner，动态 import 本模块并调用 run(PARAMS)。
+// 调用方：uiforge-archive.mjs --ego 通过 stdin 注入 runner，动态 import 本模块并调用 run()/runBatch()。
 // 职责：导航目标页 → 通过 CDP 事件记录全部网络响应 → 返回结构化结果。
 // 归档写盘（relFor / index.json / serve.mjs）留在主进程，保证产物与 Playwright 版完全一致。
 // 说明：登录态来自 ego profile（HttpOnly cookie 无法导出，因此抓取必须发生在 ego 浏览器内）。
 
 const MAX_BODY = 12 * 1024 * 1024
 const sleep = ms => new Promise(r => setTimeout(r, ms))
+
+// 默认拦截名单：广告/分析/统计域。实测同一页面导航 7.4s → 1.1s（-85%），正文内容不变。
+// 这些响应进归档也只是死快照，但会阻塞 load 事件与网络空闲，是抓取耗时的主要来源。
+const ADS = [
+  '*doubleclick*', '*googlesyndication*', '*googletagmanager*', '*google-analytics*',
+  '*adtrafficquality*', '*fundingchoices*', '*cloudflareinsights*', '*googleadservices*',
+  '*amazon-adsystem*', '*criteo*', '*taboola*', '*outbrain*', '*scorecardresearch*',
+]
 
 // 响应头统一小写（对齐 Playwright response.headers() 行为）
 const lowerHeaders = h => { const out = {}; for (const k of Object.keys(h || {})) out[k.toLowerCase()] = String(h[k]); return out }
@@ -33,12 +41,9 @@ async function warm(page) {
   } catch {}
 }
 
-export async function run(P = {}) {
-  const { start, explore = false, spaceId = null, quietMs = 1200, blockAds = true, blockUrls = null } = P
-
-  // 复用已登录 TaskSpace（登录态在 ego profile 内）；无 spaceId 时新建（仅适合公开站）
-  const task = spaceId ? await taskSpace(spaceId) : await taskSpace('uiforge-capture ' + Date.now())
-  const page = (await task.pages())[0] || await task.newPage()
+// 单页捕获：在同一 page 上导航并录制（run 与 runBatch 共用）
+async function captureOne(page, start, P = {}) {
+  const { explore = false, quietMs = 1200, blockAds = true, blockUrls = null } = P
 
   await page.cdp('Network.enable', {})
   const pending = new Map()   // requestId → { method, url, status, headers, done, failed }
@@ -85,13 +90,6 @@ export async function run(P = {}) {
 
   await drain()  // 清掉 enable 之前的残留事件
 
-  // 拦截广告/分析域：实测同一页面导航从 7.4s → 1.1s（-85%），正文内容不变。
-  // 这些第三方响应对归档零价值（回放里也只是死快照），但会阻塞 load 事件与网络空闲。
-  const ADS = [
-    '*doubleclick*', '*googlesyndication*', '*googletagmanager*', '*google-analytics*',
-    '*adtrafficquality*', '*fundingchoices*', '*cloudflareinsights*', '*googleadservices*',
-    '*amazon-adsystem*', '*criteo*', '*taboola*', '*outbrain*', '*scorecardresearch*',
-  ]
   const blocked = blockUrls && blockUrls.length ? blockUrls : (blockAds ? ADS : [])
   if (blocked.length) {
     try { await page.cdp('Network.setBlockedURLs', { urls: blocked }) } catch {}
@@ -103,8 +101,6 @@ export async function run(P = {}) {
   if (explore) await warm(page)
   await sleep(500)
   await settle()
-
-  if (blocked.length) { try { await page.cdp('Network.setBlockedURLs', { urls: [] }) } catch {} }
 
   // 统一取响应体；取不到（已释放/失败/超限）的条目按原版语义直接跳过
   const responses = []
@@ -128,4 +124,43 @@ export async function run(P = {}) {
   try { docHtml = await page.evaluate(() => document.documentElement.outerHTML) } catch {}
 
   return { start, origin, docHtml, responses }
+}
+
+async function openPage(spaceId, name) {
+  // 复用已登录 TaskSpace（登录态在 ego profile 内）；无 spaceId 时新建（仅适合公开站）
+  const task = spaceId ? await taskSpace(spaceId) : await taskSpace(name + ' ' + Date.now())
+  const page = (await task.pages())[0] || await task.newPage()
+  return page
+}
+
+// 单页模式（保持向后兼容）
+export async function run(P = {}) {
+  const page = await openPage(P.spaceId, 'uiforge-capture')
+  return await captureOne(page, P.start, P)
+}
+
+// 批量模式：同一 ego 进程 + 同一 Page 顺序抓多个 URL，省掉每页 5~8s 的进程/space 创建开销。
+// 单页失败自动重试 retries 次（默认 1），失败项记入 results[].error 而不中断整批。
+export async function runBatch(P = {}) {
+  const { urls = [], retries = 1 } = P
+  const page = await openPage(P.spaceId, 'uiforge-batch')
+  const results = []
+  const t0 = Date.now()
+  let ok = 0, failed = 0
+  for (let i = 0; i < urls.length; i++) {
+    const u = urls[i]
+    let attempt = 0, res = null, err = null
+    while (attempt <= retries && !res) {
+      try { res = await captureOne(page, u, P) }
+      catch (e) { err = e; attempt++; if (attempt <= retries) await sleep(2000) }
+    }
+    if (res) { ok++; results.push({ ok: true, ...res }) }
+    else { failed++; results.push({ ok: false, start: u, error: String((err && err.message) || err) }) }
+    const done = i + 1
+    const avg = (Date.now() - t0) / done / 1000
+    const etaMin = Math.round(avg * (urls.length - done) / 60)
+    console.log('[' + done + '/' + urls.length + '] ' + (res ? 'ok' : 'FAIL') + ' ' + avg.toFixed(1) + 's/页 剩余约 ' + etaMin + ' 分钟 ' + u)
+  }
+  console.log('BATCH_DONE ok=' + ok + ' failed=' + failed)
+  return { results, ok, failed }
 }
