@@ -43,9 +43,11 @@ async function warm(page) {
 
 // 单页捕获：在同一 page 上导航并录制（run 与 runBatch 共用）
 async function captureOne(page, start, P = {}) {
-  const { explore = false, quietMs = 1200, blockAds = true, blockUrls = null } = P
+  const { explore = false, quietMs = 1200, blockAds = true, blockUrls = null, freshDocument = false } = P
 
   await page.cdp('Network.enable', {})
+  // 禁用缓存：否则重访同一页面时资源返回 304（无 body），归档里就是空条目 → 回放破图/空白
+  try { await page.cdp('Network.setCacheDisabled', { cacheDisabled: true }) } catch {}
   const pending = new Map()   // requestId → { method, url, status, headers, done, failed }
 
   // 读取并累积本页 CDP 事件（page.events() 读后即清空，必须自行累积）
@@ -95,6 +97,10 @@ async function captureOne(page, start, P = {}) {
     try { await page.cdp('Network.setBlockedURLs', { urls: blocked }) } catch {}
   }
 
+  // 批量模式下同一 Page 连续 goto 时，Next.js/Nuxt 类 SPA 会拦成本地路由跳转（只发 RSC/XHR，不发 HTML 文档），
+  // 导致归档里只有资源没有页面本体。先回 about:blank 强制下一个导航是全新文档。
+  if (freshDocument) { try { await page.goto('about:blank', { timeout: 15000 }) } catch {} }
+
   await page.goto(start, { timeout: 60000 })
   await page.waitForLoadState()
   await sleep(quietMs)
@@ -118,10 +124,22 @@ async function captureOne(page, start, P = {}) {
     } catch {}
   }
 
-  // 主文档兜底：无匹配 HTML 响应时用渲染后的 DOM 合成（对齐原版 page.content() 兜底）
+  // 主文档兜底：只要「请求的 URL 本身」没有 HTML 条目，就用渲染后的 DOM 合成一条。
+  // 场景：SPA 重定向到带参数 URL（Next middleware rewrite）、客户端路由只发 RSC、
+  // 或服务端返回非 html 内容——不补的话回放时该路径直接 599/404。
   let origin = start, docHtml = ''
   try { origin = await page.evaluate(() => location.origin) } catch {}
   try { docHtml = await page.evaluate(() => document.documentElement.outerHTML) } catch {}
+  const norm = u => { try { const x = new URL(u); return x.origin + x.pathname + x.search } catch { return u } }
+  const startKey = norm(start)
+  const hasStartDoc = responses.some(r => (r.headers['content-type'] || '').includes('html') && norm(r.url) === startKey)
+  if (!hasStartDoc && docHtml) {
+    responses.unshift({
+      method: 'GET', url: start, status: 200,
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+      bodyB64: Buffer.from(docHtml, 'utf8').toString('base64'),
+    })
+  }
 
   return { start, origin, docHtml, responses }
 }
@@ -134,16 +152,26 @@ async function openPage(spaceId, name) {
 }
 
 // 单页模式（保持向后兼容）
+// 重要：ego 的 TaskSpace 用完后必须 finish()，否则 space 会持续累积，
+// 拓到上限后新建的 space 会降级/复用，导致部分页面拿不到 HTML 文档（表现为归档里大片页面只剩资源）。
 export async function run(P = {}) {
-  const page = await openPage(P.spaceId, 'uiforge-capture')
-  return await captureOne(page, P.start, P)
+  const ownsSpace = !P.spaceId
+  const task = await (P.spaceId ? taskSpace(P.spaceId) : taskSpace('uiforge-capture ' + Date.now()))
+  try {
+    const page = (await task.pages())[0] || await task.newPage()
+    return await captureOne(page, P.start, P)
+  } finally {
+    if (ownsSpace) { try { await task.finish({ keep: false }) } catch {} }
+  }
 }
 
 // 批量模式：同一 ego 进程 + 同一 Page 顺序抓多个 URL，省掉每页 5~8s 的进程/space 创建开销。
 // 单页失败自动重试 retries 次（默认 1），失败项记入 results[].error 而不中断整批。
 export async function runBatch(P = {}) {
   const { urls = [], retries = 1 } = P
-  const page = await openPage(P.spaceId, 'uiforge-batch')
+  const ownsSpace = !P.spaceId
+  const task = await (P.spaceId ? taskSpace(P.spaceId) : taskSpace('uiforge-batch ' + Date.now()))
+  const page = (await task.pages())[0] || await task.newPage()
   const results = []
   const t0 = Date.now()
   let ok = 0, failed = 0
@@ -151,7 +179,7 @@ export async function runBatch(P = {}) {
     const u = urls[i]
     let attempt = 0, res = null, err = null
     while (attempt <= retries && !res) {
-      try { res = await captureOne(page, u, P) }
+      try { res = await captureOne(page, u, { ...P, freshDocument: true }) }
       catch (e) { err = e; attempt++; if (attempt <= retries) await sleep(2000) }
     }
     if (res) { ok++; results.push({ ok: true, ...res }) }
@@ -162,5 +190,6 @@ export async function runBatch(P = {}) {
     console.log('[' + done + '/' + urls.length + '] ' + (res ? 'ok' : 'FAIL') + ' ' + avg.toFixed(1) + 's/页 剩余约 ' + etaMin + ' 分钟 ' + u)
   }
   console.log('BATCH_DONE ok=' + ok + ' failed=' + failed)
+  if (ownsSpace) { try { await task.finish({ keep: false }) } catch {} }
   return { results, ok, failed }
 }

@@ -36,9 +36,10 @@ const egoCmd = valAt('--ego-cmd') || process.env.EGO_BROWSER_CMD || (process.pla
 const egoSpaceRaw = valAt('--ego-space') || process.env.EGO_TASK_SPACE_ID || null
 const egoSpace = egoSpaceRaw ? (Number(egoSpaceRaw) || egoSpaceRaw) : null
 const valueIdx = new Set(); for (const nm of ['--out-dir', '--viewport', '--profile', '--storage-state', '--ego-cmd', '--ego-space', '--block', '--urls']) { const i = argv.indexOf(nm); if (i >= 0) valueIdx.add(i + 1) }
-const start = argv.find((a, idx) => !a.startsWith('--') && !valueIdx.has(idx))
-const urlsFileArg = valAt('--urls')
-if (!start && !urlsFileArg) { console.error('  no url'); process.exit(1) }
+let start = argv.find((a, idx) => !a.startsWith('--') && !valueIdx.has(idx))
+let prevStartNorm = null, prevOrigin = null
+const urlsFile = valAt('--urls')
+if (!start && !urlsFile) { console.error('  no url'); process.exit(1) }
 
 const MAX_BODY = 12 * 1024 * 1024
 const hash = s => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return h.toString(36) }
@@ -180,7 +181,6 @@ async function run() {
   if (useEgo) {
     // 登录态在 ego profile 内（HttpOnly cookie 无法导出），捕获发生在 ego 浏览器里，无需 --storage-state
     if (capOpts.storageState) console.log(`    ${D}--storage-state ignored in ego mode: session lives in the ego profile${X}`)
-  const urlsFile = valAt('--urls')
       // 批量模式：单进程 + 单 space 顺序抓，结果合并进同一个 archive
     if (urlsFile) {
       if (!existsSync(urlsFile)) { console.error(`  找不到 URL 清单: ${urlsFile}`); process.exit(1) }
@@ -239,8 +239,30 @@ async function run() {
     } finally { await close() }
   }
 
+  // 批量模式增量：把 out-dir 已有 index.json 的条目读回，避免补抓把之前的页面冲掉
+  // （写 archive 是整目录重建，不是 append）
+  if (urlsFile && existsSync(path.join(outDir, 'index.json'))) {
+    try {
+      const prev = JSON.parse(readFileSync(path.join(outDir, 'index.json'), 'utf8'))
+      let kept = 0
+      for (const e of prev.entries || []) {
+        if (!e || !e.key || rec.has(e.key)) continue
+        try {
+          const body = readFileSync(path.join(outDir, 'files', e.file))
+          rec.set(e.key, { method: e.method, url: e.url, status: e.status, headers: e.headers || {}, body })
+          kept++
+        } catch {}
+      }
+      // 沿用旧归档的入口基准（批量模式没有位置参数 start，不能让它变成 undefined）
+      if (!start && prev.start) { start = prev.start; docHtml = docHtml || '' }
+      if (prev.startNorm) prevStartNorm = prev.startNorm
+      if (prev.origin) prevOrigin = prev.origin
+      console.log(`    ${D}增量合并：保留已有 ${kept} 条条目${X}`)
+    } catch (e) { console.log(`    ${D}旧 index.json 读取失败（忽略）: ${e.message}${X}`) }
+  }
+
   // pick the main-document record for '/', else fall back to the rendered content()
-  const startNorm = norm(start)
+  const startNorm = prevStartNorm || norm(start)
   const docRec = [...rec.values()].find(r => norm(r.url) === startNorm && (r.headers['content-type'] || '').includes('html'))
 
   /* ---------------- write the archive (a browsable, editable mirror) ---------------- */
