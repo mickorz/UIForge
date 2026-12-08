@@ -29,10 +29,12 @@ const explore = argv.includes('--explore')
 const capOpts = { headed: argv.includes('--headed'), profile: valAt('--profile'), storageState: valAt('--storage-state') }
 // --ego：用 ego-lite 作为捕获引擎（登录态在 ego profile 内，抓取必须发生在该浏览器里）
 const useEgo = argv.includes('--ego') || process.env.UIFORGE_EGO === '1'
+// --block <pattern> 可多次，覆盖默认广告名单；--no-block 关闭拦截
+const blockList = argv.reduce((acc, a, i) => (a === '--block' && argv[i + 1] ? [...acc, argv[i + 1]] : acc), [])
 const egoCmd = valAt('--ego-cmd') || process.env.EGO_BROWSER_CMD || (process.platform === 'win32' ? 'ego-browser.exe' : 'ego-browser')
 const egoSpaceRaw = valAt('--ego-space') || process.env.EGO_TASK_SPACE_ID || null
 const egoSpace = egoSpaceRaw ? (Number(egoSpaceRaw) || egoSpaceRaw) : null
-const valueIdx = new Set(); for (const nm of ['--out-dir', '--viewport', '--profile', '--storage-state', '--ego-cmd', '--ego-space']) { const i = argv.indexOf(nm); if (i >= 0) valueIdx.add(i + 1) }
+const valueIdx = new Set(); for (const nm of ['--out-dir', '--viewport', '--profile', '--storage-state', '--ego-cmd', '--ego-space', '--block']) { const i = argv.indexOf(nm); if (i >= 0) valueIdx.add(i + 1) }
 const start = argv.find((a, idx) => !a.startsWith('--') && !valueIdx.has(idx))
 if (!start) { console.error('  no url'); process.exit(1) }
 
@@ -119,7 +121,7 @@ async function captureViaEgo(startUrl, { explore, norm }) {
   const selfDir = path.dirname(fileURLToPath(import.meta.url))
   const runner = [
     'const fs = await import("node:fs/promises")',
-    'const P = ' + JSON.stringify({ start: startUrl, explore, spaceId: egoSpace }),
+    'const P = ' + JSON.stringify({ start: startUrl, explore, spaceId: egoSpace, blockAds: !argv.includes('--no-block'), blockUrls: blockList }),
     'const MOD = await import(' + JSON.stringify(pathToFileURL(path.join(selfDir, 'ego-capture.mjs')).href) + ')',
     'const r = await MOD.run(P)',
     'await fs.writeFile(' + JSON.stringify(outFile) + ', JSON.stringify(r))',
