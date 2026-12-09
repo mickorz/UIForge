@@ -175,7 +175,7 @@ async function captureViaEgo(startUrl, { explore, norm }) {
 async function run() {
   const B = '\x1b[1m', D = '\x1b[2m', G = '\x1b[32m', C = '\x1b[36m', X = '\x1b[0m'
   const rec = new Map()   // "METHOD normUrl" → { method, url, status, headers, body:Buffer }
-  const norm = u => { try { const x = new URL(u); for (const p of ['_rsc', '__nextDataReq', '_', 'cb', 'ts', 'timestamp']) x.searchParams.delete(p); return x.origin + x.pathname + (x.search || '') } catch { return u } }
+  const norm = u => { try { const x = new URL(u); for (const p of ['__nextDataReq', '_', 'cb', 'ts', 'timestamp']) x.searchParams.delete(p); return x.origin + x.pathname + (x.search || '') } catch { return u } }
   let docHtml = '', origin = start
 
   if (useEgo) {
@@ -311,7 +311,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const idx = JSON.parse(readFileSync(path.join(HERE, 'index.json'), 'utf8'))
-const norm = u => { try { const x = new URL(u); for (const p of ['_rsc','__nextDataReq','_','cb','ts','timestamp']) x.searchParams.delete(p); return x.origin + x.pathname + (x.search || '') } catch { return u } }
+const norm = u => { try { const x = new URL(u); for (const p of ['__nextDataReq', '_', 'cb', 'ts', 'timestamp']) x.searchParams.delete(p); return x.origin + x.pathname + (x.search || '') } catch { return u } }
 const byKey = new Map(), byNorm = new Map(), byPath = new Map()
 for (const e of idx.entries) { byKey.set(e.key, e); byNorm.set(e.method + ' ' + norm(e.url), e); try { byPath.set(e.method + ' ' + new URL(e.url).pathname, e) } catch {} }
 const PORT = +(process.env.PORT || 8787)
