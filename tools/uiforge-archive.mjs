@@ -313,7 +313,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const idx = JSON.parse(readFileSync(path.join(HERE, 'index.json'), 'utf8'))
 const norm = u => { try { const x = new URL(u); for (const p of ['__nextDataReq', '_', 'cb', 'ts', 'timestamp']) x.searchParams.delete(p); return x.origin + x.pathname + (x.search || '') } catch { return u } }
 const byKey = new Map(), byNorm = new Map(), byPath = new Map()
-for (const e of idx.entries) { byKey.set(e.key, e); byNorm.set(e.method + ' ' + norm(e.url), e); try { byPath.set(e.method + ' ' + new URL(e.url).pathname, e) } catch {} }
+// 尾斜杠等价：/x 与 /x/ 视为同一路由（Next.js 站经常给出带尾斜杠的链接，不归一化就 204 空白）
+const np = p => (p.length > 1 ? p.replace(/\\/+$/, '') : p)
+for (const e of idx.entries) { byKey.set(e.key, e); byNorm.set(e.method + ' ' + norm(e.url), e); try { byPath.set(e.method + ' ' + np(new URL(e.url).pathname), e) } catch {} }
 const PORT = +(process.env.PORT || 8787)
 const HOST = process.env.HOST || '127.0.0.1'   // local replay; set HOST=0.0.0.0 to expose it
 const inject = \`<script>(function(){try{var _d=Date;Date=class extends _d{constructor(){super(1751328000000)}static now(){return 1751328000000}};}catch(e){}
@@ -321,7 +323,7 @@ navigator.sendBeacon=function(){return true};try{window.WebSocket=function(){ret
 http.createServer((req, res) => {
   const full = idx.origin + req.url
   const isRoot = req.url === '/' || req.url === '' || req.url.startsWith('/?')
-  let e = byKey.get(req.method + ' ' + full) || byNorm.get(req.method + ' ' + norm(full)) || byPath.get(req.method + ' ' + (req.url.split('?')[0]))
+  let e = byKey.get(req.method + ' ' + full) || byNorm.get(req.method + ' ' + norm(full)) || byPath.get(req.method + ' ' + np(req.url.split('?')[0]))
   if (!e && isRoot) e = idx.entries.find(x => norm(x.url) === idx.startNorm && (x.ct || '').includes('html')) || idx.entries.find(x => (x.ct || '').includes('text/html')) || idx.entries[0]
   if (!e) { res.writeHead(204, { 'access-control-allow-origin': '*' }); return res.end() }
   // The archive is documented as editable, so a file may have been renamed or deleted since
