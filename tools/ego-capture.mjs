@@ -101,28 +101,65 @@ async function captureOne(page, start, P = {}) {
   // 导致归档里只有资源没有页面本体。先回 about:blank 强制下一个导航是全新文档。
   if (freshDocument) { try { await page.goto('about:blank', { timeout: 15000 }) } catch {} }
 
+  // 边交互边收割响应体：Chrome 响应体缓冲区有限，多步交互后较早的响应会被释放，必须逐步取回
+  const responses = []
+  async function harvest() {
+    await drain()
+    for (const [id, r] of pending) {
+      if (r.harvested || !r.done || r.failed || r.status === null) continue
+      r.harvested = true
+      const h = r.headers || {}
+      // 与原版一致的响应头剔除（重编码/逐跳/安全敏感头不进归档）
+      for (const k of ['content-encoding', 'content-length', 'transfer-encoding', 'set-cookie', 'strict-transport-security', 'content-security-policy']) delete h[k]
+      try {
+        const b = await page.cdp('Network.getResponseBody', { requestId: id.replace(/:redirect$/, '') })
+        if (!b || !b.body) continue
+        const bodyB64 = b.base64Encoded ? b.body : Buffer.from(b.body, 'utf8').toString('base64')
+        if (Buffer.from(bodyB64, 'base64').length > MAX_BODY) continue
+        responses.push({ method: r.method, url: r.url, status: r.status, headers: h, bodyB64 })
+      } catch {}
+    }
+  }
+
   await page.goto(start, { timeout: 60000 })
   await page.waitForLoadState()
   await sleep(quietMs)
   if (explore) await warm(page)
+  // 交互步骤（启动参数 --steps <json> 传进来）：到达需要点击才出现的子视图，期间响应同样被录制
+  if (Array.isArray(P.steps)) {
+    await sleep(500)
+    for (const st of P.steps) {
+      try {
+        if (st.goto) { await page.goto(st.goto, { timeout: 60000 }); await page.waitForLoadState().catch(() => {}) }
+        else if (st.click || st.selector) {
+          // selector：CSS 选择器；click：按钮文本（精确前缀匹配）；scope=dialog 限制在弹窗内
+          const pt = await page.evaluate(`(() => {
+            const root = ${JSON.stringify(st.scope || '')} === 'dialog' ? (document.querySelector('[role=dialog]') || document) : document
+            const sel = ${JSON.stringify(st.selector || '')}
+            const txt = ${JSON.stringify(st.click || '')}
+            let el = sel ? root.querySelector(sel)
+              : [...root.querySelectorAll('button,[role=button],a,summary,[role=tab]')].find(b => (b.innerText || '').trim().startsWith(txt))
+            if (!el) return null
+            const r = el.getBoundingClientRect()
+            if (!r.width || !r.height) return null
+            return { x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2) }
+          })()`)
+          if (!pt) { console.log('STEPS: 未找到元素 ' + (st.selector || st.click)); continue }
+          await page.mouse.click(pt.x, pt.y, { label: 'steps ' + (st.selector || st.click) })
+        }
+        else if (st.key) { await page.keyboard.press(st.key) }
+        else if (st.wait) { await sleep(st.wait); continue }
+        await sleep(st.after ?? (st.goto ? 2000 : (st.click || st.selector) ? 1500 : 500))
+        await harvest()  // 边点边收：避免后续步骤把早先步骤的响应体挤出 Chrome 缓冲区
+      } catch (e) { console.log('STEPS 步骤失败 ' + JSON.stringify(st) + ': ' + (e && e.message || e)) }
+    }
+    await sleep(500)
+  }
   await sleep(500)
   await settle()
 
-  // 统一取响应体；取不到（已释放/失败/超限）的条目按原版语义直接跳过
-  const responses = []
-  for (const [id, r] of pending) {
-    if (!r.done || r.failed || r.status === null) continue
-    const h = r.headers || {}
-    // 与原版一致的响应头剔除（重编码/逐跳/安全敏感头不进归档）
-    for (const k of ['content-encoding', 'content-length', 'transfer-encoding', 'set-cookie', 'strict-transport-security', 'content-security-policy']) delete h[k]
-    try {
-      const b = await page.cdp('Network.getResponseBody', { requestId: id.replace(/:redirect$/, '') })
-      if (!b || !b.body) continue
-      const bodyB64 = b.base64Encoded ? b.body : Buffer.from(b.body, 'utf8').toString('base64')
-      if (Buffer.from(bodyB64, 'base64').length > MAX_BODY) continue
-      responses.push({ method: r.method, url: r.url, status: r.status, headers: h, bodyB64 })
-    } catch {}
-  }
+  // 收尾：收割剩余响应体（已收割的跳过）
+  await harvest()
 
   // 主文档兜底：只要「请求的 URL 本身」没有 HTML 条目，就用渲染后的 DOM 合成一条。
   // 场景：SPA 重定向到带参数 URL（Next middleware rewrite）、客户端路由只发 RSC、

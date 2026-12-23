@@ -34,8 +34,11 @@ const useEgo = argv.includes('--ego') || process.env.UIFORGE_EGO === '1'
 const blockList = argv.reduce((acc, a, i) => (a === '--block' && argv[i + 1] ? [...acc, argv[i + 1]] : acc), [])
 const egoCmd = valAt('--ego-cmd') || process.env.EGO_BROWSER_CMD || (process.platform === 'win32' ? 'ego-browser.exe' : 'ego-browser')
 const egoSpaceRaw = valAt('--ego-space') || process.env.EGO_TASK_SPACE_ID || null
+// --steps <file.json> 交互步骤（仅 ego 模式）：[{wait},{goto},{click,scope,after},{key}]，用于到达要点开才出现的子视图
+const stepsFile = valAt('--steps')
+const steps = stepsFile ? JSON.parse(readFileSync(stepsFile, 'utf8')) : null
 const egoSpace = egoSpaceRaw ? (Number(egoSpaceRaw) || egoSpaceRaw) : null
-const valueIdx = new Set(); for (const nm of ['--out-dir', '--viewport', '--profile', '--storage-state', '--ego-cmd', '--ego-space', '--block', '--urls']) { const i = argv.indexOf(nm); if (i >= 0) valueIdx.add(i + 1) }
+const valueIdx = new Set(); for (const nm of ['--out-dir', '--viewport', '--profile', '--storage-state', '--ego-cmd', '--ego-space', '--block', '--urls', '--steps']) { const i = argv.indexOf(nm); if (i >= 0) valueIdx.add(i + 1) }
 let start = argv.find((a, idx) => !a.startsWith('--') && !valueIdx.has(idx))
 let prevStartNorm = null, prevOrigin = null
 const urlsFile = valAt('--urls')
@@ -124,7 +127,7 @@ async function captureViaEgoBatch(urls, { explore, norm }) {
   const selfDir = path.dirname(fileURLToPath(import.meta.url))
   const runner = [
     'const fs = await import("node:fs/promises")',
-    'const P = ' + JSON.stringify({ urls, explore, spaceId: egoSpace, blockAds: !argv.includes('--no-block'), blockUrls: blockList }),
+    'const P = ' + JSON.stringify({ urls, explore, steps, spaceId: egoSpace, blockAds: !argv.includes('--no-block'), blockUrls: blockList }),
     'const MOD = await import(' + JSON.stringify(pathToFileURL(path.join(selfDir, 'ego-capture.mjs')).href) + ')',
     'const r = await MOD.runBatch(P)',
     'await fs.writeFile(' + JSON.stringify(outFile) + ', JSON.stringify(r))',
@@ -146,12 +149,13 @@ async function captureViaEgoBatch(urls, { explore, norm }) {
 // ego-lite 捕获引擎：spawn `ego-browser nodejs`，stdin 注入 runner（动态 import ego-capture.mjs），
 // 结果 JSON 落到 outDir/.ego-capture.json 后读回。登录态在 ego profile 内，无需 auth.json。
 async function captureViaEgo(startUrl, { explore, norm }) {
+  // steps 来自模块顶层 --steps 参数
   mkdirSync(outDir, { recursive: true })
   const outFile = path.resolve(outDir, '.ego-capture.json').split(path.sep).join('/')   // ego 脚本不继承 cwd，必须绝对路径
   const selfDir = path.dirname(fileURLToPath(import.meta.url))
   const runner = [
     'const fs = await import("node:fs/promises")',
-    'const P = ' + JSON.stringify({ start: startUrl, explore, spaceId: egoSpace, blockAds: !argv.includes('--no-block'), blockUrls: blockList }),
+    'const P = ' + JSON.stringify({ start: startUrl, explore, steps, spaceId: egoSpace, blockAds: !argv.includes('--no-block'), blockUrls: blockList }),
     'const MOD = await import(' + JSON.stringify(pathToFileURL(path.join(selfDir, 'ego-capture.mjs')).href) + ')',
     'const r = await MOD.run(P)',
     'await fs.writeFile(' + JSON.stringify(outFile) + ', JSON.stringify(r))',
