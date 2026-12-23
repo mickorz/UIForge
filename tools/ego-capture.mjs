@@ -121,8 +121,9 @@ async function captureOne(page, start, P = {}) {
     }
   }
 
-  await page.goto(start, { timeout: 60000 })
-  await page.waitForLoadState()
+  // 部分站点 load 事件被第三方脚本/游戏 iframe 拖死（goto 60s 超时但文档已可读）：超时后继续，靠 settle() 收尾
+  await page.goto(start, { timeout: 60000 }).catch(e => console.log('goto 超时/失败（继续录制）：' + String((e && e.message) || e).slice(0, 120)))
+  await page.waitForLoadState().catch(() => {})
   await sleep(quietMs)
   if (explore) await warm(page)
   // 交互步骤（启动参数 --steps <json> 传进来）：到达需要点击才出现的子视图，期间响应同样被录制
